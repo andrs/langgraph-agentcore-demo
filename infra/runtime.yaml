@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Chapter 9 - AgentCore Browser, Memory, execution role and Runtime
+
+Parameters:
+  ImageUri:
+    Type: String
+  NovaActSecretArn:
+    Type: String
+    Default: ""
+    Description: Optional Secrets Manager ARN holding the Nova Act API key
+
+Conditions:
+  HasNovaKey: !Not [!Equals [!Ref NovaActSecretArn, ""]]
+
+Resources:
+  Browser:
+    Type: AWS::BedrockAgentCore::BrowserCustom
+    Properties:
+      Name: supertronBrowser
+      NetworkConfiguration: {NetworkMode: PUBLIC}
+
+  Memory:
+    Type: AWS::BedrockAgentCore::Memory
+    Properties:
+      Name: web_agent_memory
+      Description: LangGraph checkpoint store for the Supertron web browsing agent
+      EventExpiryDuration: 30
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: supertron-web-agent-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}
+              ArnLike: {"aws:SourceArn": !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"}
+      Policies:
+        - PolicyName: agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Model
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/eu.anthropic.claude-sonnet-4-6*
+                  # EU cross-region profile routes to any EU region's foundation model
+                  - arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-sonnet-4-6*
+              - Sid: Browser
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:StartBrowserSession
+                  - bedrock-agentcore:StopBrowserSession
+                  - bedrock-agentcore:GetBrowserSession
+                  - bedrock-agentcore:ConnectBrowserAutomationStream
+                Resource: !GetAtt Browser.BrowserArn
+              - Sid: CodeInterpreter
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:StartCodeInterpreterSession
+                  - bedrock-agentcore:StopCodeInterpreterSession
+                  - bedrock-agentcore:InvokeCodeInterpreter
+                Resource: !Sub arn:aws:bedrock-agentcore:${AWS::Region}:aws:code-interpreter/aws.codeinterpreter.v1
+              - Sid: Memory
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:CreateEvent
+                  - bedrock-agentcore:GetEvent
+                  - bedrock-agentcore:ListEvents
+                  - bedrock-agentcore:DeleteEvent
+                  - bedrock-agentcore:ListSessions
+                Resource: !GetAtt Memory.MemoryArn
+              - Sid: PullImage
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/supertron-web-agent
+              - Sid: EcrToken
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*
+              - Sid: DescribeLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+              - Sid: Tracing
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: "*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: {StringEquals: {"cloudwatch:namespace": bedrock-agentcore}}
+        - !If
+          - HasNovaKey
+          - PolicyName: nova-act-secret
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref NovaActSecretArn
+          - !Ref AWS::NoValue
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: supertron_web_agent
+      Description: Supertron multi-vendor memory search agent
+      RoleArn: !GetAtt ExecutionRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration: {ContainerUri: !Ref ImageUri}
+      NetworkConfiguration: {NetworkMode: PUBLIC}
+      ProtocolConfiguration: HTTP
+      LifecycleConfiguration: {IdleRuntimeSessionTimeout: 900, MaxLifetime: 3600}
+      EnvironmentVariables:
+        AWS_DEFAULT_REGION: !Ref AWS::Region
+        BROWSER_ID: !GetAtt Browser.BrowserId
+        AGENTCORE_MEMORY_ID: !GetAtt Memory.MemoryId
+        NOVA_ACT_SECRET_ARN: !Ref NovaActSecretArn
+
+Outputs:
+  RuntimeArn: {Value: !GetAtt Runtime.AgentRuntimeArn}
+  RuntimeId: {Value: !GetAtt Runtime.AgentRuntimeId}
+  BrowserId: {Value: !GetAtt Browser.BrowserId}
+  MemoryId: {Value: !GetAtt Memory.MemoryId}
+  MemoryArn: {Value: !GetAtt Memory.MemoryArn}

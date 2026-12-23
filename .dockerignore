@@ -1,0 +1,4 @@
+**
+!agent/
+!agent/**/*.py
+!requirements.lock
